@@ -4,6 +4,8 @@ class Settings(BaseSettings):
     app_name: str = "Les envies pour Plex"
     database_url: str = "sqlite:////data/media.db"
     library_path: str = "/media/movies"
+    series_library_path: str = "/media/series"
+    library_scan_interval_minutes: int = 60
     wishlist_interval_minutes: int = 360
     discovery_interval_minutes: int = 360
     discovery_min_rating: float = 7.0
@@ -25,12 +27,14 @@ class Settings(BaseSettings):
     c411_api_key: str = ""
     c411_endpoint: str = "https://c411.org/api/torznab"
     c411_categories: str = "2000,2010,2030,2050,2060,2070,2080,2090,5000,5060,5070,5080"
+    c411_series_categories: str = "5000,5070,2000"
     c411_request_delay_seconds: float = 4.2
 
     quality_required_language: str = "MULTI"
     quality_preferred_resolution: str = "1080p"
     quality_preferred_codecs: str = "H265,x265,HEVC"
     quality_max_size_gb: float = 5.0
+    quality_max_size_gb_episode: float = 3.0
     quality_allowed_sources: str = "WEB-DL,WEBRip,BluRay,WEB"
     quality_min_seeders: int = 2
     show_force_title_mismatch: bool = False
@@ -39,6 +43,7 @@ class Settings(BaseSettings):
     transmission_user: str = ""
     transmission_password: str = ""
     transmission_download_dir: str = "/downloads"
+    transmission_series_download_dir: str = ""
 
     plex_url: str = ""
     plex_token: str = ""

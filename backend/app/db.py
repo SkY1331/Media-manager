@@ -91,6 +91,69 @@ class DiscoveryAutoAdded(Base):
     tmdb_id = Column(Integer, primary_key=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
+# Les identifiants TMDB des séries et des films se recouvrent : tables séparées.
+class Series(Base):
+    __tablename__ = "series"
+    id = Column(Integer, primary_key=True)
+    tmdb_id = Column(Integer, unique=True, index=True, nullable=False)
+    title = Column(String, nullable=False)
+    original_title = Column(String)
+    year = Column(Integer)
+    poster_path = Column(String)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+class EpisodeFile(Base):
+    __tablename__ = "episode_files"
+    id = Column(Integer, primary_key=True)
+    path = Column(String, unique=True, nullable=False)
+    filename = Column(String, nullable=False)
+    size_bytes = Column(BigInteger, default=0)
+    title = Column(String)
+    folder_title = Column(String)
+    year = Column(Integer)
+    tmdb_id = Column(Integer)
+    episodes = Column(Text, nullable=False)  # JSON [[saison, épisode], ...]
+
+class SeriesFollow(Base):
+    __tablename__ = "series_follows"
+    id = Column(Integer, primary_key=True)
+    series_id = Column(Integer, ForeignKey("series.id"), unique=True, nullable=False)
+    seasons = Column(Text, default="[]")
+    future = Column(Boolean, default=True)
+    auto_download = Column(Boolean, default=False)
+    status = Column(String, default="WAITING")
+    note = Column(Text)
+    have = Column(Integer, default=0)
+    wanted = Column(Integer, default=0)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    last_checked_at = Column(DateTime)
+
+class SeriesRelease(Base):
+    __tablename__ = "series_releases"
+    id = Column(Integer, primary_key=True)
+    series_id = Column(Integer, ForeignKey("series.id"), index=True, nullable=False)
+    title = Column(String, nullable=False)
+    infohash = Column(String, index=True)
+    season = Column(Integer)   # recherche d'origine, pour retrouver l'URL privée
+    episode = Column(Integer)
+    found_at = Column(DateTime, default=datetime.utcnow)
+
+class SeriesDownload(Base):
+    __tablename__ = "series_downloads"
+    id = Column(Integer, primary_key=True)
+    series_id = Column(Integer, ForeignKey("series.id"), index=True, nullable=False)
+    title = Column(String)
+    label = Column(String)
+    episodes = Column(Text, nullable=False)
+    transmission_hash = Column(String, index=True)
+    status = Column(String, default="DOWNLOADING")
+    started_at = Column(DateTime, default=datetime.utcnow)
+
+class SeriesIgnore(Base):
+    __tablename__ = "series_ignore"
+    tmdb_id = Column(Integer, primary_key=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
 Base.metadata.create_all(engine)
 
 def get_db():

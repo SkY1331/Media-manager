@@ -1,13 +1,14 @@
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, timedelta
 from app.config import settings
 from app.db import AppSetting, DiscoveryIgnore, DiscoveryAutoAdded, Movie, Wishlist, Download
 from app.library import local_matches
 from app.plex import plex_has_movie, plex_movie_index
 from app.services import (
-    aggregate_c411_completions, c411_browse_movies, tmdb_discover, tmdb_get, tmdb_search,
+    aggregate_c411_completions, c411_period_name, c411_top_films, c411_torrent_notes,
+    tmdb_discover, tmdb_get, tmdb_search,
 )
 
 SETTING_KEY = "discovery"
@@ -76,15 +77,6 @@ def normalize_popularity_days(value):
     if v in POPULARITY_PERIODS:
         return v
     return min(POPULARITY_PERIODS, key=lambda p: abs(p - v))
-
-def popularity_page_cap(days):
-    """Assez de pages pour couvrir la période : le top n'est pas dans les derniers envois."""
-    days = int(days)
-    if days <= 1:
-        return 8
-    if days <= 7:
-        return 25
-    return 40
 
 def validate_discovery_updates(updates):
     if "min_rating" in updates:
@@ -195,7 +187,8 @@ def _tmdb_rated_nouveautes(cfg, today, limit):
     )
 
 def _recent_by_completions(ranked, wanted):
-    """Résout les films déjà classés par complétions C411, sans filtre de date de sortie."""
+    """Films déjà triés par complétions. Écarte les catalogues trop anciens (ex. 1986)."""
+    min_year = date.today().year - 1
     candidates = []
     searches = 0
     seen = set()
@@ -205,6 +198,8 @@ def _recent_by_completions(ranked, wanted):
         if int(row.get("grabs") or 0) <= 0:
             continue
         year = row.get("year")
+        if year and int(year) < min_year:
+            continue
         tid = row.get("tmdb_id")
         if not tid:
             if searches >= 30:
@@ -237,13 +232,33 @@ def _recent_by_completions(ranked, wanted):
     for row, meta in loaded:
         if not meta:
             continue
+        if meta.get("year") and int(meta["year"]) < min_year:
+            continue
         out.append({
             **meta,
+            "infohash": row.get("infohash"),
             "c411_grabs": int(row.get("grabs") or 0),
             "c411_releases": int(row.get("releases") or 0),
         })
     out.sort(key=lambda x: x["c411_grabs"], reverse=True)
-    return out[:wanted]
+    kept = out[:wanted]
+    for item in kept:
+        if not item.get("infohash"):
+            continue
+        try:
+            notes = c411_torrent_notes(item["infohash"])
+        except Exception:
+            continue
+        if notes.get("year") and int(notes["year"]) < min_year:
+            item["_drop"] = True
+            continue
+        if notes.get("c411_trust") is not None:
+            item["c411_trust"] = notes["c411_trust"]
+            item["c411_trust_votes"] = notes.get("c411_trust_votes") or 0
+        if notes.get("c411_tmdb_rating"):
+            item["vote_average"] = notes["c411_tmdb_rating"]
+            item["vote_count"] = notes.get("c411_tmdb_votes") or item.get("vote_count")
+    return [item for item in kept if not item.get("_drop")]
 
 def load_popular_nouveautes(cfg, today, limit, refresh=False):
     """Films récents classés par complétions C411. Repli sur la note TMDB si C411 ne répond pas."""
@@ -256,13 +271,7 @@ def load_popular_nouveautes(cfg, today, limit, refresh=False):
         return cached, _popularity_cache["source"]
     source = "c411"
     try:
-        since = datetime.now(timezone.utc) - timedelta(days=int(cfg["popularity_days"]))
-        raw = c411_browse_movies(
-            pages=popularity_page_cap(cfg["popularity_days"]),
-            page_size=100,
-            since=since,
-            categories="2030",
-        )
+        raw = c411_top_films(c411_period_name(cfg["popularity_days"]), pages=3, per_page=40)
         ranked = aggregate_c411_completions(raw)
         if not ranked or max(x["grabs"] for x in ranked) <= 0:
             raise RuntimeError("C411 n'a renvoyé aucune complétion")

@@ -1,5 +1,5 @@
-import base64, re, time, unicodedata, urllib.parse, xml.etree.ElementTree as ET
-from datetime import timezone
+import base64, re, threading, time, unicodedata, urllib.parse, xml.etree.ElementTree as ET
+from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 import requests
@@ -7,6 +7,8 @@ from app.config import settings
 
 TORZNAB = {"torznab": "http://torznab.com/schemas/2015/feed"}
 _last_c411 = 0.0
+_c411_lock = threading.Lock()
+_c411_json_root = None
 _LIGATURES = str.maketrans({"œ": "oe", "Œ": "oe", "æ": "ae", "Æ": "ae", "ß": "ss"})
 
 def norm(s):
@@ -27,7 +29,7 @@ def parse_release(name):
     group = gm.group(1) if gm else ""
     return resolution, codec, language, source, group
 
-def score_release(name, size_bytes, seeders, expected_title=None, expected_original=None, expected_year=None):
+def score_release(name, size_bytes, seeders, expected_title=None, expected_original=None, expected_year=None, max_size_gb=None):
     resolution, codec, language, source, group = parse_release(name)
     reject = []
     score = 0.0
@@ -41,8 +43,9 @@ def score_release(name, size_bytes, seeders, expected_title=None, expected_origi
 
     if settings.quality_required_language.upper() not in name.upper():
         reject.append("MULTI requis")
-    if size_bytes > int(settings.quality_max_size_gb * 1024**3):
-        reject.append(f"> {settings.quality_max_size_gb:g} Go")
+    max_size_gb = max_size_gb or settings.quality_max_size_gb
+    if size_bytes > int(max_size_gb * 1024**3):
+        reject.append(f"> {max_size_gb:g} Go")
     if seeders < settings.quality_min_seeders:
         reject.append(f"< {settings.quality_min_seeders} seeders")
 
@@ -147,10 +150,53 @@ def _c411_throttle():
     global _last_c411
     if not settings.c411_api_key:
         raise RuntimeError("C411_API_KEY manquante")
-    elapsed = time.monotonic() - _last_c411
-    if _last_c411 and elapsed < settings.c411_request_delay_seconds:
-        time.sleep(settings.c411_request_delay_seconds - elapsed)
-    _last_c411 = time.monotonic()
+    # Les passages automatiques tournent dans un autre thread que l'interface.
+    with _c411_lock:
+        elapsed = time.monotonic() - _last_c411
+        if _last_c411 and elapsed < settings.c411_request_delay_seconds:
+            time.sleep(settings.c411_request_delay_seconds - elapsed)
+        _last_c411 = time.monotonic()
+
+def _c411_api_root():
+    endpoint = (settings.c411_endpoint or "").rstrip("/")
+    if endpoint.endswith("/torznab"):
+        return endpoint[: -len("/torznab")]
+    return "https://c411.org/api"
+
+def c411_json(path, params=None):
+    """API JSON C411 (clé Torznab). Essaie aussi l'URL sans « /api » doublé si la première est refusée."""
+    global _c411_json_root
+    root = _c411_api_root()
+    roots = [root, root[:-len("/api")]] if root.endswith("/api") else [root]
+    if _c411_json_root in roots:
+        roots = [_c411_json_root]
+    for i, candidate in enumerate(roots):
+        try:
+            data = _c411_json_get(candidate + path, params)
+        except requests.HTTPError as e:
+            code = e.response.status_code if e.response is not None else 0
+            if i + 1 < len(roots) and code in (401, 403, 404):
+                continue
+            raise
+        _c411_json_root = candidate
+        return data
+
+def _c411_json_get(url, params=None):
+    _c411_throttle()
+    r = requests.get(
+        url,
+        params={"apikey": settings.c411_api_key, **(params or {})},
+        headers={"Accept": "application/json", "User-Agent": "MediaManager"},
+        timeout=30,
+    )
+    r.raise_for_status()
+    try:
+        data = r.json()
+    except ValueError:
+        raise RuntimeError(f"Réponse C411 illisible ({r.status_code})")
+    if isinstance(data, dict) and data.get("error"):
+        raise RuntimeError(data.get("message") or data.get("statusMessage") or "erreur C411")
+    return data
 
 def c411_query(params):
     """Appel Torznab C411. Respecte le délai entre requêtes."""
@@ -353,9 +399,9 @@ def c411_browse_movies(pages=5, page_size=100, since=None, categories=None):
         if not page_rows:
             break
         dates=[r["published"] for r in page_rows if r.get("published")]
-        if since and dates:
+        if since:
             page_rows=[r for r in page_rows if r.get("published") and r["published"]>=since]
-            exhausted=max(dates)<since
+            exhausted=bool(dates) and max(dates)<since
         else:
             exhausted=False
         added=0
@@ -389,7 +435,11 @@ def aggregate_c411_completions(items):
         if not g:
             g={"tmdb_id":tid,"title":parsed,"year":year,"grabs":0,"releases":0}
             groups[key]=g
-        g["grabs"]=max(g["grabs"], int(it.get("grabs") or 0))
+        grabs=int(it.get("grabs") or 0)
+        if grabs>=g["grabs"]:
+            g["grabs"]=grabs
+            if it.get("infohash"):
+                g["infohash"]=it.get("infohash")
         g["releases"]+=1
         if tid:
             g["tmdb_id"]=tid
@@ -406,12 +456,96 @@ def aggregate_c411_completions(items):
         if host is None and g.get("year"):
             host=by_title.get((norm(g["title"]), g["year"]+1)) or by_title.get((norm(g["title"]), g["year"]-1))
         if host and host is not g:
-            host["grabs"]=max(host["grabs"], g["grabs"])
+            if g["grabs"]>=host["grabs"]:
+                host["grabs"]=g["grabs"]
+                if g.get("infohash"):
+                    host["infohash"]=g.get("infohash")
             host["releases"]+=g["releases"]
             drop.append(key)
     for key in drop:
         groups.pop(key, None)
     return sorted(groups.values(), key=lambda x:(x["grabs"], x["releases"]), reverse=True)
+
+def c411_period_name(days):
+    days=int(days)
+    if days<=1:
+        return "day"
+    if days<=7:
+        return "week"
+    return "month"
+
+def c411_top_films(period, pages=3, per_page=50, subcategory=6):
+    """Films uploadés sur la période, déjà triés par complétions (onglet Film de C411)."""
+    seen=set()
+    out=[]
+    for page in range(max(1, int(pages))):
+        data=c411_json("/api/torrents/today-paginated", {
+            "period": period,
+            "categoryId": 1,
+            "subcategoryId": subcategory,
+            "sortBy": "completions",
+            "sortOrder": "desc",
+            "offset": page * per_page,
+            "perPage": per_page,
+        })
+        rows=data.get("data") or []
+        if not isinstance(rows, list) or not rows:
+            break
+        for row in rows:
+            name=(row.get("name") or "").strip()
+            ih=(row.get("infoHash") or "").lower()
+            if not name or not ih or ih in seen:
+                continue
+            seen.add(ih)
+            created=row.get("createdAt") or ""
+            published=None
+            if created:
+                try:
+                    published=datetime.fromisoformat(created.replace("Z", "+00:00"))
+                    if published.tzinfo is None:
+                        published=published.replace(tzinfo=timezone.utc)
+                except ValueError:
+                    published=None
+            out.append({
+                "title": name,
+                "grabs": int(row.get("completions") or 0),
+                "infohash": ih,
+                "published": published,
+                "categories": [2030],
+            })
+        if len(rows)<per_page:
+            break
+    return out
+
+def c411_torrent_notes(infohash):
+    """Note TMDB reprise par C411, et score de confiance C411 de la release la plus complétée."""
+    data=c411_json(f"/api/torrents/{infohash}", {})
+    tmdb=((data.get("metadata") or {}).get("tmdbData") or {})
+    trust=data.get("trust") or {}
+    tmdb_id=tmdb.get("id")
+    try:
+        tmdb_id=int(tmdb_id) if tmdb_id else None
+    except (TypeError, ValueError):
+        tmdb_id=None
+    score=trust.get("score")
+    try:
+        score=int(score) if score is not None else None
+    except (TypeError, ValueError):
+        score=None
+    rating=tmdb.get("rating")
+    try:
+        rating=round(float(rating), 1) if rating is not None else None
+    except (TypeError, ValueError):
+        rating=None
+    return {
+        "tmdb_id": tmdb_id,
+        "title": tmdb.get("title"),
+        "year": tmdb.get("year"),
+        "c411_tmdb_rating": rating,
+        "c411_tmdb_votes": tmdb.get("ratingCount"),
+        "c411_trust": score,
+        "c411_trust_votes": int(trust.get("votesCount") or 0),
+    }
 
 def c411_candidate_titles(q, limit=8):
     """Cherche sur C411 et déduit des titres de films à résoudre via TMDB."""
@@ -452,13 +586,13 @@ class Transmission:
             raise RuntimeError(data.get("result") or "erreur Transmission")
         return data.get("arguments",{})
 
-    def add_url(self, url):
+    def add_url(self, url, download_dir=None):
         r=requests.get(url,timeout=30)
         r.raise_for_status()
         return self.rpc("torrent-add",{
             "metainfo":base64.b64encode(r.content).decode(),
             "paused":False,
-            "download-dir":settings.transmission_download_dir
+            "download-dir":download_dir or settings.transmission_download_dir
         })
 
     def list(self):

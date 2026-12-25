@@ -1,4 +1,5 @@
 import asyncio
+import json
 from datetime import datetime
 import requests
 from fastapi import FastAPI, Depends, HTTPException
@@ -11,23 +12,28 @@ from app.discovery import (
     load_discovery_settings, save_discovery_settings, validate_discovery_updates,
     fetch_discovery, process_discovery,
 )
-from app.library import scan, local_matches, db_search
+from app.library import LibraryUnavailable, scan, local_matches, db_search
 from app.plex import plex_open_url
+from app.series import process_follows, router as series_router, scan_series, series_download_labels
 from app.services import tmdb_search, tmdb_get, c411_search, c411_candidate_titles, transmission, torrent_incomplete, TORRENT_STATUS, norm, release_matches_tmdb
 
 app=FastAPI(title=settings.app_name,version="0.1.0")
 install_auth(app)
+app.include_router(series_router)
 
 class GrabDownloadSettings(BaseModel):
     quality_required_language: str
     quality_preferred_resolution: str
     quality_preferred_codecs: str
     quality_max_size_gb: float
+    quality_max_size_gb_episode: float
     quality_allowed_sources: str
     quality_min_seeders: int
     c411_categories: str
+    c411_series_categories: str
     c411_request_delay_seconds: float
     transmission_download_dir: str
+    transmission_series_download_dir: str
     plex_url: str
     plex_token: str
     show_force_title_mismatch: bool
@@ -37,11 +43,14 @@ class GrabDownloadSettingsUpdate(BaseModel):
     quality_preferred_resolution: str | None = None
     quality_preferred_codecs: str | None = None
     quality_max_size_gb: float | None = None
+    quality_max_size_gb_episode: float | None = None
     quality_allowed_sources: str | None = None
     quality_min_seeders: int | None = None
     c411_categories: str | None = None
+    c411_series_categories: str | None = None
     c411_request_delay_seconds: float | None = None
     transmission_download_dir: str | None = None
+    transmission_series_download_dir: str | None = None
     plex_url: str | None = None
     plex_token: str | None = None
     show_force_title_mismatch: bool | None = None
@@ -105,17 +114,54 @@ def persist_show_force_title_mismatch(db, value: bool):
         row.value = payload
     db.commit()
 
+_GRAB_KEY = "grab_download"
+
+def _saved_grab_settings(db):
+    row = db.get(AppSetting, _GRAB_KEY)
+    try:
+        data = json.loads(row.value) if row else {}
+    except ValueError:
+        data = {}
+    return data if isinstance(data, dict) else {}
+
+def apply_grab_settings(db):
+    """Réapplique au démarrage les réglages modifiés dans l'interface. Le reste vient de .env."""
+    try:
+        saved = GrabDownloadSettingsUpdate(**_saved_grab_settings(db)).model_dump(exclude_none=True)
+    except ValueError as e:
+        print("[settings]", e)
+        return
+    for key, value in saved.items():
+        setattr(settings, key, value)
+
+def persist_grab_settings(db, updates):
+    changed = {k: v for k, v in updates.items() if getattr(settings, k) != v}
+    if not changed:
+        return
+    payload = json.dumps({**_saved_grab_settings(db), **changed})
+    row = db.get(AppSetting, _GRAB_KEY)
+    if row is None:
+        db.add(AppSetting(key=_GRAB_KEY, value=payload))
+    else:
+        row.value = payload
+    db.commit()
+    for key, value in changed.items():
+        setattr(settings, key, value)
+
 def read_grab_download_settings():
     return GrabDownloadSettings(
         quality_required_language=settings.quality_required_language,
         quality_preferred_resolution=settings.quality_preferred_resolution,
         quality_preferred_codecs=settings.quality_preferred_codecs,
         quality_max_size_gb=settings.quality_max_size_gb,
+        quality_max_size_gb_episode=settings.quality_max_size_gb_episode,
         quality_allowed_sources=settings.quality_allowed_sources,
         quality_min_seeders=settings.quality_min_seeders,
         c411_categories=settings.c411_categories,
+        c411_series_categories=settings.c411_series_categories,
         c411_request_delay_seconds=settings.c411_request_delay_seconds,
         transmission_download_dir=settings.transmission_download_dir,
+        transmission_series_download_dir=settings.transmission_series_download_dir,
         plex_url=settings.plex_url,
         plex_token=settings.plex_token,
         show_force_title_mismatch=bool(settings.show_force_title_mismatch),
@@ -133,7 +179,7 @@ def ensure_movie(db,tmdb_id):
 def health(): return {"ok":True}
 
 @app.post("/api/library/scan")
-def scan_library(db:Session=Depends(get_db)): return scan(db)
+def scan_library(db:Session=Depends(get_db)): return scan_all(db)
 
 @app.get("/api/settings/grab-download")
 def get_grab_download_settings(db:Session=Depends(get_db)):
@@ -145,14 +191,15 @@ def update_grab_download_settings(payload: GrabDownloadSettingsUpdate, db:Sessio
     updates=payload.model_dump(exclude_none=True)
     if "quality_max_size_gb" in updates and updates["quality_max_size_gb"] <= 0:
         raise HTTPException(400,"quality_max_size_gb doit être > 0")
+    if "quality_max_size_gb_episode" in updates and updates["quality_max_size_gb_episode"] <= 0:
+        raise HTTPException(400,"quality_max_size_gb_episode doit être > 0")
     if "quality_min_seeders" in updates and updates["quality_min_seeders"] < 0:
         raise HTTPException(400,"quality_min_seeders doit être >= 0")
     if "c411_request_delay_seconds" in updates and updates["c411_request_delay_seconds"] < 0:
         raise HTTPException(400,"c411_request_delay_seconds doit être >= 0")
 
     force_title = updates.pop("show_force_title_mismatch", None)
-    for key, value in updates.items():
-        setattr(settings, key, value)
+    persist_grab_settings(db, updates)
     if force_title is not None:
         persist_show_force_title_mismatch(db, force_title)
     return {"ok":True,"settings":read_grab_download_settings().model_dump()}
@@ -439,6 +486,7 @@ def downloads(db:Session=Depends(get_db)):
     live={x.get("hashString"):x for x in torrents if x.get("hashString")}
     by_hash={d.transmission_hash:d for d in db.query(Download).all() if d.transmission_hash}
     dirty=False
+    series_labels=series_download_labels(db, {h for h, t in live.items() if not torrent_incomplete(t)})
     for d in by_hash.values():
         t=live.get(d.transmission_hash)
         if t and not torrent_incomplete(t) and d.status!="COMPLETED":
@@ -457,7 +505,7 @@ def downloads(db:Session=Depends(get_db)):
             "id":t.get("id"),
             "hash":t.get("hashString"),
             "tmdb_id":m.tmdb_id if m else None,
-            "title":m.title if m else t.get("name") or "Inconnu",
+            "title":m.title if m else series_labels.get(t.get("hashString")) or t.get("name") or "Inconnu",
             "name":t.get("name") or "",
             "status":TORRENT_STATUS.get(t.get("status"), "Téléchargement"),
             "progress":round(float(t.get("percentDone") or 0)*100,1),
@@ -468,54 +516,96 @@ def downloads(db:Session=Depends(get_db)):
         })
     return {"items":out}
 
+def process_wish(db, wish_id):
+    w=db.get(Wishlist,wish_id)
+    m=db.get(Movie,w.movie_id) if w else None
+    if not m or w.status not in ("WAITING","FOUND"):
+        return
+    if db.query(Download).filter_by(movie_id=m.id).first() or local_matches(db,m.title,m.original_title,m.year):
+        db.delete(w)
+        return
+    title,year,original=m.title,m.year,m.original_title
+    db.commit()
+    found=[]
+    for x in c411_search(title,year,original,verify_tmdb=True):
+        if not x["accepted"] or not x.get("tmdb_match",True):
+            continue
+        ok,_=release_matches_tmdb(x["title"],title,original,year)
+        if ok:
+            found.append(x)
+    # L'envie a pu être retirée ou mise en pause pendant la recherche.
+    db.expire_all()
+    w=db.query(Wishlist).filter_by(id=wish_id).first()
+    if not w or w.status=="PAUSED":
+        return
+    w.last_checked_at=datetime.utcnow()
+    if not found:
+        w.status="WAITING"
+        return
+    best=found[0]; w.status="FOUND"
+    if w.auto_download and best["download_url"]:
+        added=transmission.add_url(best["download_url"])
+        info=added.get("torrent-added") or added.get("torrent-duplicate") or {}
+        r=Release(movie_id=m.id,title=best["title"],size_bytes=best["size_bytes"],
+                  seeders=best["seeders"],leechers=best["leechers"],
+                  score=best["score"],accepted=True,infohash=best["infohash"])
+        db.add(r); db.flush()
+        db.add(Download(movie_id=m.id,release_id=r.id,transmission_hash=info.get("hashString")))
+        m.status="DOWNLOADING"
+        db.delete(w)
+
 def process_wishlist():
     db=SessionLocal()
     try:
-        for w in db.query(Wishlist).filter(Wishlist.status.in_(["WAITING","FOUND"])).all():
-            m=db.get(Movie,w.movie_id)
-            if not m:
-                continue
-            if db.query(Download).filter_by(movie_id=m.id).first() or local_matches(db,m.title,m.original_title,m.year):
-                db.delete(w)
-                continue
-            found=[]
-            for x in c411_search(m.title,m.year,m.original_title,verify_tmdb=True):
-                if not x["accepted"] or not x.get("tmdb_match",True):
-                    continue
-                ok,_=release_matches_tmdb(x["title"],m.title,m.original_title,m.year)
-                if ok:
-                    found.append(x)
-            w.last_checked_at=datetime.utcnow()
-            if not found:
-                w.status="WAITING"; continue
-            best=found[0]; w.status="FOUND"
-            if w.auto_download and best["download_url"]:
-                ok,_=release_matches_tmdb(best["title"],m.title,m.original_title,m.year)
-                if not ok:
-                    continue
-                added=transmission.add_url(best["download_url"])
-                info=added.get("torrent-added") or added.get("torrent-duplicate") or {}
-                r=Release(movie_id=m.id,title=best["title"],size_bytes=best["size_bytes"],
-                          seeders=best["seeders"],leechers=best["leechers"],
-                          score=best["score"],accepted=True,infohash=best["infohash"])
-                db.add(r); db.flush()
-                db.add(Download(movie_id=m.id,release_id=r.id,transmission_hash=info.get("hashString")))
-                m.status="DOWNLOADING"
-                db.delete(w)
-        db.commit()
+        ids=[w.id for w in db.query(Wishlist).filter(Wishlist.status.in_(["WAITING","FOUND"])).all()]
+        for wish_id in ids:
+            # Une envie en échec ne doit pas annuler les envois Transmission déjà faits.
+            try:
+                process_wish(db, wish_id)
+                db.commit()
+            except Exception as e:
+                db.rollback()
+                print("[wishlist]", wish_id, e)
     finally:
         db.close()
 
-async def wishlist_loop():
+def scan_all(db):
+    out={}
+    for name, run in (("movies", scan), ("series", scan_series)):
+        try:
+            out[name]=run(db)
+        except LibraryUnavailable as e:
+            db.rollback()
+            out[name]={"error":str(e)}
+    return out
+
+def run_scan():
+    db=SessionLocal()
+    try:
+        print("[library]", scan_all(db))
+    finally:
+        db.close()
+
+async def scan_loop():
     while True:
-        try: process_wishlist()
-        except Exception as e: print("[wishlist]",e)
+        await asyncio.sleep(max(300,settings.library_scan_interval_minutes*60))
+        try: await asyncio.to_thread(run_scan)
+        except Exception as e: print("[library]",e)
+
+async def wishlist_loop():
+    # Le stock doit être à jour avant de décider ce qui manque.
+    try: await asyncio.to_thread(run_scan)
+    except Exception as e: print("[library]",e)
+    while True:
+        for job in (process_wishlist, process_follows):
+            try: await asyncio.to_thread(job)
+            except Exception as e: print("[wishlist]",e)
         await asyncio.sleep(max(60,settings.wishlist_interval_minutes*60))
 
 async def discovery_loop():
     await asyncio.sleep(20)
     while True:
-        try: process_discovery()
+        try: await asyncio.to_thread(process_discovery)
         except Exception as e: print("[discovery]",e)
         await asyncio.sleep(max(60,settings.discovery_interval_minutes*60))
 
@@ -532,7 +622,9 @@ async def startup():
     db=SessionLocal()
     try:
         apply_show_force_title_mismatch(db)
+        apply_grab_settings(db)
     finally:
         db.close()
     asyncio.create_task(wishlist_loop())
+    asyncio.create_task(scan_loop())
     asyncio.create_task(discovery_loop())

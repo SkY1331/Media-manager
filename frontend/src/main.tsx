@@ -1,39 +1,9 @@
 import React,{useEffect,useState} from "react";
 import{createRoot}from"react-dom/client";
 import"./style.css";
+import{API,POP_PERIODS,Poster,apiFetch,eta,fmtDate,fmtGrabs,popPeriodLabel,rate,setOnUnauthorized,size}from"./common";
+import{SeriesView}from"./series";
 
-const API=import.meta.env.VITE_API_BASE||"/api";
-const POSTER=(path?:string|null,w=185)=>path?`https://image.tmdb.org/t/p/w${w}${path}`:"";
-
-let onUnauthorized:()=>void=()=>{};
-function setOnUnauthorized(fn:()=>void){onUnauthorized=fn}
-
-async function apiFetch(path:string, init:RequestInit={}){
-  const headers=new Headers(init.headers||{});
-  if(init.body && !headers.has("Content-Type")) headers.set("Content-Type","application/json");
-  const r=await fetch(`${API}${path}`,{...init,credentials:"include",headers});
-  if(r.status===401) onUnauthorized();
-  return r;
-}
-
-function size(n:number){const u=["B","Ko","Mo","Go","To"];let v=n||0,i=0;while(v>=1024&&i<u.length-1){v/=1024;i++}return `${v.toFixed(i>=3?2:0)} ${u[i]}`}
-function rate(n:number){return `${size(n||0)}/s`}
-function eta(s?:number|null){
-  if(s==null||s<0)return "ETA indisponible";
-  if(s<60)return `${Math.round(s)} s`;
-  if(s<3600)return `${Math.floor(s/60)} min`;
-  const h=Math.floor(s/3600),m=Math.floor((s%3600)/60);
-  return m?`${h} h ${m} min`:`${h} h`;
-}
-function fmtDate(s?:string|null){
-  if(!s)return "";
-  const d=new Date(s+"T00:00:00");
-  if(Number.isNaN(d.getTime()))return s;
-  return d.toLocaleDateString("fr-FR",{day:"numeric",month:"short",year:"numeric"});
-}
-function Poster({path,w=185,className="poster"}:{path?:string|null;w?:number;className?:string}){
-  return path?<img className={className} src={POSTER(path,w)} alt="" loading="lazy"/>:<div className={`${className} empty`} aria-hidden/>;
-}
 function Brand({tagline}:{tagline?:string}){
   return <div className="brand">
     <span className="logo" aria-hidden="true"/>
@@ -57,11 +27,14 @@ type GrabDownloadSettings={
   quality_preferred_resolution:string;
   quality_preferred_codecs:string;
   quality_max_size_gb:number;
+  quality_max_size_gb_episode:number;
   quality_allowed_sources:string;
   quality_min_seeders:number;
   c411_categories:string;
+  c411_series_categories:string;
   c411_request_delay_seconds:number;
   transmission_download_dir:string;
+  transmission_series_download_dir:string;
   plex_url:string;
   plex_token:string;
   show_force_title_mismatch:boolean;
@@ -110,16 +83,6 @@ function writeDiscCache(data:DiscoveryLists, savedAt=Date.now()){
       savedAt,
     }));
   }catch{}
-}
-const POP_PERIODS:[number,string][]=[[1,"24 h"],[7,"7 j"],[30,"30 j"]];
-function popPeriodLabel(days?:number){
-  return POP_PERIODS.find(([d])=>d===Number(days))?.[1]||"7 j";
-}
-function fmtGrabs(n:number){
-  const v=Math.round(Number(n)||0);
-  if(v>=10000) return `${Math.round(v/1000)}k`;
-  if(v>=1000) return `${(v/1000).toFixed(1).replace(".",",")}k`;
-  return v.toLocaleString("fr-FR");
 }
 function fmtWhen(ts?:number|null){
   if(!ts) return "";
@@ -185,11 +148,14 @@ function App({onLogout,authRequired}:{onLogout:()=>void;authRequired:boolean}){
     quality_preferred_resolution:"1080p",
     quality_preferred_codecs:"H265,x265,HEVC",
     quality_max_size_gb:5,
+    quality_max_size_gb_episode:3,
     quality_allowed_sources:"WEB-DL,WEBRip,BluRay,WEB",
     quality_min_seeders:2,
     c411_categories:"2000,2010,2030,2050,2060,2070,2080,2090,5000,5060,5070,5080",
+    c411_series_categories:"5000,5070,2000",
     c411_request_delay_seconds:4.2,
     transmission_download_dir:"",
+    transmission_series_download_dir:"",
     plex_url:"",
     plex_token:"",
     show_force_title_mismatch:false
@@ -209,6 +175,9 @@ function App({onLogout,authRequired}:{onLogout:()=>void;authRequired:boolean}){
   });
   const[savingDisc,setSavingDisc]=useState(false);
   const[discSettingsMsg,setDiscSettingsMsg]=useState("");
+  const[tab,setTab]=useState<"films"|"series">(()=>localStorage.getItem("tab")==="series"?"series":"films");
+  const[seriesSearch,setSeriesSearch]=useState({q:"",n:0});
+  const[scanMsg,setScanMsg]=useState(""),[scanning,setScanning]=useState(false);
   const[isMobile,setIsMobile]=useState(()=>typeof window!=="undefined"&&window.matchMedia("(max-width: 860px)").matches);
 
   async function home(){
@@ -278,6 +247,7 @@ function App({onLogout,authRequired}:{onLogout:()=>void;authRequired:boolean}){
 
   async function search(){
     if(!q.trim())return;
+    if(tab==="series"){setSeriesSearch(s=>({q:q.trim(),n:s.n+1}));return}
     setBusy(true);setBusyMsg("Recherche TMDB · bibliothèque · C411…");setSearched(true);setSearchMsg("");setSearchSources(null);setMovie(null);
     try{
       const d=await apiFetch(`/search?q=${encodeURIComponent(q)}`).then(r=>r.json());
@@ -383,7 +353,24 @@ function App({onLogout,authRequired}:{onLogout:()=>void;authRequired:boolean}){
       setDlState({id,status:"error",msg:e?.message||"Impossible d'ajouter à Transmission"});
     }
   }
+  function switchTab(next:"films"|"series"){
+    goHome();
+    setTab(next);
+    localStorage.setItem("tab",next);
+  }
+  async function scanLibrary(){
+    setScanning(true);setScanMsg("");
+    try{
+      const r=await apiFetch(`/library/scan`,{method:"POST"});
+      if(!r.ok)throw new Error();
+      const d=await r.json();
+      const line=(name:string,x:any)=>`${name} : ${x.error||`${x.added} ajouté(s), ${x.removed} retiré(s), ${x.added+x.updated+x.unchanged} au total${x.unrecognized?`, ${x.unrecognized} non reconnu(s)`:""}`}`;
+      setScanMsg([line("Films",d.movies),line("Séries",d.series)].join(" · "));
+    }catch{setScanMsg("Le scan a échoué.")}
+    finally{setScanning(false)}
+  }
   function goHome(){
+    setSeriesSearch(s=>({q:"",n:s.n+1}));
     setShowSettings(false);
     setMovie(null);
     setResults([]);
@@ -405,6 +392,7 @@ function App({onLogout,authRequired}:{onLogout:()=>void;authRequired:boolean}){
       const payload={
         ...settings,
         quality_max_size_gb:Number(settings.quality_max_size_gb),
+        quality_max_size_gb_episode:Number(settings.quality_max_size_gb_episode),
         quality_min_seeders:Number(settings.quality_min_seeders),
         c411_request_delay_seconds:Number(settings.c411_request_delay_seconds),
       };
@@ -510,9 +498,16 @@ function App({onLogout,authRequired}:{onLogout:()=>void;authRequired:boolean}){
 
   function discCard(x:any){
     const grabs=Number(x.c411_grabs)||0;
+    const tmdb=Number(x.vote_average)||0;
+    const trust=x.c411_trust;
+    const trustTitle=trust==null?"":`Note C411 ${trust}/100${x.c411_trust_votes?` · ${x.c411_trust_votes} votes`:""}`;
     return <div className="card tile" key={x.tmdb_id} onClick={()=>open(x)} title={x.title}>
       <Poster path={x.poster_path} w={342} className="poster tile-poster"/>
-      {grabs>0&&<span className="tile-grabs" title={`${grabs.toLocaleString("fr-FR")} complétés sur C411`}>{fmtGrabs(grabs)}</span>}
+      {(tmdb>0||trust!=null||grabs>0)&&<span className="tile-notes">
+        {tmdb>0&&<b title="Note TMDB">TMDB {tmdb.toFixed(1)}</b>}
+        {trust!=null&&<b title={trustTitle}>C411 {trust}</b>}
+        {grabs>0&&<span title={`${grabs.toLocaleString("fr-FR")} complétés sur C411`}>{fmtGrabs(grabs)}</span>}
+      </span>}
       <button className="ghost tile-hide" onClick={e=>{e.stopPropagation();ignoreDisc(x.tmdb_id)}}>Masquer</button>
     </div>;
   }
@@ -556,6 +551,16 @@ function App({onLogout,authRequired}:{onLogout:()=>void;authRequired:boolean}){
       </span>
     </button>;
   }
+  const downloadsBoard=board("board-dl","Téléchargements",downloads.length,null,
+    dlError?<p className="empty-msg">{dlError}</p>:downloads.length===0?<p className="empty-state">Aucun téléchargement en cours.</p>:
+    <div className="side-list">{downloads.map(d=><div className="card list-item dl-item" key={d.hash||d.id}>
+      <div className="list-item-head">
+        <span className="meta"><b>{d.title}</b><small>{d.status} · {rate(d.rate_download)} · {eta(d.eta)}{d.name&&d.name!==d.title?` · ${d.name}`:""}</small>{d.error&&<em>{d.error}</em>}</span>
+        <span className="dl-pct">{d.progress}%</span>
+      </div>
+      <div className="bar"><i style={{width:`${Math.min(100,d.progress||0)}%`}}/></div>
+    </div>)}</div>
+  );
   const wishTmdbIds=new Set(wishlist.map((w:any)=>w.tmdb_id).filter(Boolean));
   const dlTmdbIds=new Set(downloads.map((d:any)=>d.tmdb_id).filter(Boolean));
   const hiddenDiscIds=new Set([...wishTmdbIds,...dlTmdbIds]);
@@ -589,8 +594,12 @@ function App({onLogout,authRequired}:{onLogout:()=>void;authRequired:boolean}){
       <a href="/" className="brand-home" onClick={e=>{e.preventDefault();goHome()}} title="Retour à l'accueil">
         <Brand tagline="Bibliothèque · C411 · Transmission"/>
       </a>
+      <div className="tabs" role="group" aria-label="Type de contenu">
+        <button className={`ghost ${tab==="films"?"on":""}`} aria-pressed={tab==="films"} onClick={()=>switchTab("films")}>Films</button>
+        <button className={`ghost ${tab==="series"?"on":""}`} aria-pressed={tab==="series"} onClick={()=>switchTab("series")}>Séries</button>
+      </div>
       <div className="search">
-        <input value={q} onChange={e=>setQ(e.target.value)} onKeyDown={e=>e.key==="Enter"&&search()} placeholder="Rechercher un film…"/>
+        <input value={q} onChange={e=>setQ(e.target.value)} onKeyDown={e=>e.key==="Enter"&&search()} placeholder={tab==="series"?"Rechercher une série…":"Rechercher un film…"}/>
         {busy&&<span className="spinner" aria-hidden="true"/>}
         <button onClick={search} disabled={busy||!q.trim()}>Rechercher</button>
       </div>
@@ -605,6 +614,7 @@ function App({onLogout,authRequired}:{onLogout:()=>void;authRequired:boolean}){
       {!busy&&searched&&searchSources&&results.length>0&&<span className="muted">Sources : TMDB {searchSources.tmdb||0} · Local {searchSources.local||0} · C411 {searchSources.c411||0}</span>}
     </div>}
     <div className="page">
+      {tab==="series"?<SeriesView search={seriesSearch} onClearSearch={()=>setSeriesSearch(s=>({q:"",n:s.n+1}))} forceTitleMismatch={forceTitleMismatch} downloadsBoard={downloadsBoard} onDownload={home}/>:
       <div className="workspace">
         <div className="col-main">
           {showResults&&!isMobile&&board("board-results","Résultats",results.length,
@@ -660,20 +670,11 @@ function App({onLogout,authRequired}:{onLogout:()=>void;authRequired:boolean}){
               </div>;
             })}</div>
           )}
-          {board("board-dl","Téléchargements",downloads.length,null,
-            dlError?<p className="empty-msg">{dlError}</p>:downloads.length===0?<p className="empty-state">Aucun téléchargement en cours.</p>:
-            <div className="side-list">{downloads.map(d=><div className="card list-item dl-item" key={d.hash||d.id}>
-              <div className="list-item-head">
-                <span className="meta"><b>{d.title}</b><small>{d.status} · {rate(d.rate_download)} · {eta(d.eta)}{d.name&&d.name!==d.title?` · ${d.name}`:""}</small>{d.error&&<em>{d.error}</em>}</span>
-                <span className="dl-pct">{d.progress}%</span>
-              </div>
-              <div className="bar"><i style={{width:`${Math.min(100,d.progress||0)}%`}}/></div>
-            </div>)}</div>
-          )}
+          {downloadsBoard}
         </div>
-      </div>
+      </div>}
 
-      {showResults&&isMobile&&<div className="scrim search-scrim" onClick={clearSearch}>
+      {tab==="films"&&showResults&&isMobile&&<div className="scrim search-scrim" onClick={clearSearch}>
         <section className="panel sheet search-sheet" onClick={e=>e.stopPropagation()}>
           <div className="sheet-handle" aria-hidden="true"/>
           <div className="sheet-head">
@@ -699,18 +700,23 @@ function App({onLogout,authRequired}:{onLogout:()=>void;authRequired:boolean}){
             <label>Résolution préférée<input value={settings.quality_preferred_resolution} onChange={e=>setSettings({...settings,quality_preferred_resolution:e.target.value})}/></label>
             <label>Codecs préférés (csv)<input value={settings.quality_preferred_codecs} onChange={e=>setSettings({...settings,quality_preferred_codecs:e.target.value})}/></label>
             <label>Sources autorisées (csv)<input value={settings.quality_allowed_sources} onChange={e=>setSettings({...settings,quality_allowed_sources:e.target.value})}/></label>
-            <label>Taille max (Go)<input type="number" step="0.1" min="0.1" value={settings.quality_max_size_gb} onChange={e=>setSettings({...settings,quality_max_size_gb:Number(e.target.value)})}/></label>
+            <label>Taille max d'un film (Go)<input type="number" step="0.1" min="0.1" value={settings.quality_max_size_gb} onChange={e=>setSettings({...settings,quality_max_size_gb:Number(e.target.value)})}/></label>
+            <label>Taille max par épisode (Go)<input type="number" step="0.1" min="0.1" value={settings.quality_max_size_gb_episode} onChange={e=>setSettings({...settings,quality_max_size_gb_episode:Number(e.target.value)})}/></label>
             <label>Seeders minimum<input type="number" min="0" value={settings.quality_min_seeders} onChange={e=>setSettings({...settings,quality_min_seeders:Number(e.target.value)})}/></label>
             <label>Catégories C411 (csv)<input value={settings.c411_categories} onChange={e=>setSettings({...settings,c411_categories:e.target.value})}/></label>
+            <label>Catégories C411 séries (csv)<input value={settings.c411_series_categories} onChange={e=>setSettings({...settings,c411_series_categories:e.target.value})}/></label>
             <label>Délai C411 (secondes)<input type="number" step="0.1" min="0" value={settings.c411_request_delay_seconds} onChange={e=>setSettings({...settings,c411_request_delay_seconds:Number(e.target.value)})}/></label>
             <label className="full">Dossier de téléchargement Transmission<input value={settings.transmission_download_dir} onChange={e=>setSettings({...settings,transmission_download_dir:e.target.value})}/></label>
+            <label className="full">Dossier de téléchargement des séries<input value={settings.transmission_series_download_dir} onChange={e=>setSettings({...settings,transmission_series_download_dir:e.target.value})} placeholder="Vide : même dossier que les films"/></label>
             <label className="full">URL Plex<input value={settings.plex_url||""} onChange={e=>setSettings({...settings,plex_url:e.target.value})} placeholder="http://192.168.1.10:32400"/></label>
             <label className="full">Jeton Plex<input type="password" value={settings.plex_token||""} onChange={e=>setSettings({...settings,plex_token:e.target.value})} placeholder="X-Plex-Token" autoComplete="off"/></label>
             <label className="check full"><input type="checkbox" checked={!!settings.show_force_title_mismatch} onChange={e=>setSettings({...settings,show_force_title_mismatch:e.target.checked})}/>Afficher le bouton de forcer le téléchargement malgré une différence de nom</label>
           </div>
           <div className="actions"><button onClick={saveSettings} disabled={savingSettings}>{savingSettings?"Enregistrement...":"Enregistrer"}</button>{settingsMsg&&<p className="muted">{settingsMsg}</p>}</div>
+          <h2>Bibliothèque</h2>
+          <div className="actions"><button className="ghost" onClick={scanLibrary} disabled={scanning}>{scanning?"Scan en cours…":"Scanner maintenant"}</button><p className="muted">{scanMsg||"Le scan des films et des séries est aussi lancé automatiquement."}</p></div>
           <h2>Nouveautés, attendus et classiques</h2>
-          <p className="muted settings-hint">Les nouveautés reprennent le top Film de C411 sur la période choisie (24 h, 7 j ou 30 j) : les torrents publiés dans ce laps de temps, classés par nombre de complétions. La note et les votes servent de repli si C411 ne répond pas, et pour filtrer les attendus. Les classiques restent les films anciens très bien notés, absents de la bibliothèque Plex. Tout film déjà en stock, en envie ou en téléchargement est masqué. L'ajout auto n'est fait qu'une fois par film.</p>
+          <p className="muted settings-hint">Les nouveautés sont les films uploadés sur C411 pendant la période choisie (24 h, 7 j ou 30 j), du plus complété au moins complété. Les films sortis avant l'année dernière sont écartés. La note TMDB et le score de confiance C411 sont affichés quand ils existent. La note TMDB sert aussi de repli si C411 ne répond pas, et pour filtrer les attendus. Les classiques restent les films anciens très bien notés, absents de la bibliothèque Plex. Tout film déjà en stock, en envie ou en téléchargement est masqué. L'ajout auto n'est fait qu'une fois par film.</p>
           <div className="settings-grid">
             <label>Période de popularité
               <select value={discSettings.popularity_days} onChange={e=>setDiscSettings({...discSettings,popularity_days:Number(e.target.value)})}>
@@ -749,7 +755,8 @@ function App({onLogout,authRequired}:{onLogout:()=>void;authRequired:boolean}){
                   <button className="ghost" onClick={closeMovie}>Fermer</button>
                 </div>
                 <p className="status-line">
-                  {movie.vote_average?<span className="badge auto">★ {movie.vote_average}{movie.vote_count?` · ${movie.vote_count} votes`:""}</span>:null}
+                  {movie.vote_average?<span className="badge auto" title="Note TMDB">TMDB ★ {movie.vote_average}{movie.vote_count?` · ${movie.vote_count} votes`:""}</span>:null}
+                  {movie.c411_trust!=null?<span className="badge auto" title="Score de confiance C411">C411 {movie.c411_trust}/100{movie.c411_trust_votes?` · ${movie.c411_trust_votes} votes`:""}</span>:null}
                   {movie.c411_grabs?<span className="badge auto">{Number(movie.c411_grabs).toLocaleString("fr-FR")} complétés</span>:null}
                   {movie.popularity?<span className="badge missing">Popularité {Math.round(Number(movie.popularity))}</span>:null}
                   {movie.owned?<span className="badge ok">Présent dans la bibliothèque</span>

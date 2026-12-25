@@ -7,6 +7,7 @@ services:
     volumes:
       - ./data:/data
       - ${LIBRARY_HOST_PATH:?Définissez LIBRARY_HOST_PATH dans .env}:/media/movies:ro
+      - ${SERIES_LIBRARY_HOST_PATH:?Définissez SERIES_LIBRARY_HOST_PATH dans .env}:/media/series:ro
     ports:
       - "127.0.0.1:8000:8000"
     extra_hosts:

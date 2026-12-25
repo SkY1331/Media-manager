@@ -1,13 +1,14 @@
 # Media Manager
 
-Application self-hosted pour gérer une bibliothèque de films :
+Application self-hosted pour gérer une bibliothèque de films et de séries :
 
 - rechercher un film via [TMDb](https://www.themoviedb.org/) ;
 - voir s’il est déjà présent dans la bibliothèque locale ;
 - chercher des releases via un indexer Torznab (C411) ;
 - filtrer (langue, résolution, codec, taille, seeders) ;
 - envoyer une release à [Transmission](https://transmissionbt.com/) ;
-- gérer une wishlist et une découverte automatique.
+- gérer une wishlist et une découverte automatique ;
+- suivre des séries : saisons choisies, futurs épisodes, téléchargement auto, calendrier.
 
 ## Stack
 
@@ -48,6 +49,7 @@ Copy-Item .env.example .env
 
 ```env
 LIBRARY_HOST_PATH=/chemin/vers/votre/bibliotheque
+SERIES_LIBRARY_HOST_PATH=/chemin/vers/vos/series
 TMDB_API_KEY=votre_cle_tmdb
 C411_API_KEY=votre_cle_c411
 TRANSMISSION_URL=http://host.docker.internal:9091/transmission/rpc
@@ -57,7 +59,7 @@ AUTH_PASSWORD=un-mot-de-passe-long-et-unique
 SESSION_SECRET=collez-ici-le-secret
 ```
 
-`LIBRARY_HOST_PATH` est le dossier **sur la machine qui lance Docker** (NAS, PC, serveur). Il est monté en lecture seule dans le conteneur.
+`LIBRARY_HOST_PATH` (films) et `SERIES_LIBRARY_HOST_PATH` (séries) sont des dossiers **sur la machine qui lance Docker** (NAS, PC, serveur). Ils sont obligatoires et montés en lecture seule dans le conteneur.
 
 Générer `SESSION_SECRET` :
 
@@ -75,13 +77,18 @@ docker compose up -d --build
 
 L’API n’est exposée que sur l’hôte (`127.0.0.1:8000`). Le frontend proxifie `/api` vers le backend. Swagger : [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)
 
-### Premier scan de bibliothèque
+### Scan de bibliothèque
 
-```bash
-curl -X POST http://127.0.0.1:8000/api/library/scan
-```
+Films et séries sont scannés au démarrage, puis toutes les heures (`LIBRARY_SCAN_INTERVAL_MINUTES`). Pour forcer un scan : **Paramètres → Scanner maintenant**.
 
-Le scan est incrémental (taille + date de modification mémorisées dans SQLite, volume `./data`).
+Si un dossier devient introuvable ou vide, le stock connu est conservé pour éviter de tout retélécharger.
+
+## Séries
+
+- **Recherche** : toute la série (intégrales et packs), une saison ou un épisode.
+- **Suivi** : cochez les saisons voulues et/ou « Futurs épisodes ». Sans téléchargement auto, l'app signale seulement ce qu'elle trouve. Avec, elle prend le pack d'une saison terminée en priorité, sinon les épisodes un par un.
+- **Taille** : `QUALITY_MAX_SIZE_GB_EPISODE` × nombre d'épisodes de la release. Les autres critères sont ceux des films.
+- **Noms reconnus** : `S01E02`, `S01E01-E03`, `1x02`, `Saison 1/02 - Titre`, `{tmdb-1234}`. La numérotation absolue des animés (épisode 1071 sans saison) n'est pas reconnue.
 
 ## Variables d’environnement
 
@@ -89,11 +96,17 @@ Le scan est incrémental (taille + date de modification mémorisées dans SQLite
 |---|---|
 | `LIBRARY_HOST_PATH` | Chemin hôte de la bibliothèque films (volume Docker) |
 | `LIBRARY_PATH` | Chemin **dans** le conteneur (`/media/movies`, à laisser tel quel) |
+| `SERIES_LIBRARY_HOST_PATH` | Chemin hôte de la bibliothèque séries |
+| `SERIES_LIBRARY_PATH` | Chemin **dans** le conteneur (`/media/series`, à laisser tel quel) |
+| `LIBRARY_SCAN_INTERVAL_MINUTES` | Intervalle entre deux scans automatiques |
 | `TMDB_API_KEY` | Clé TMDb |
 | `C411_API_KEY` | Clé Torznab |
 | `TRANSMISSION_URL` | URL RPC Transmission vue depuis le backend |
 | `TRANSMISSION_USER` / `TRANSMISSION_PASSWORD` | Auth Transmission (si activée) |
 | `TRANSMISSION_DOWNLOAD_DIR` | Dossier de téléchargement côté Transmission |
+| `TRANSMISSION_SERIES_DOWNLOAD_DIR` | Dossier de téléchargement des séries (vide : celui des films) |
+| `C411_SERIES_CATEGORIES` | Catégories Torznab des séries |
+| `QUALITY_MAX_SIZE_GB_EPISODE` | Taille maximale par épisode |
 | `AUTH_ENABLE` | `true` recommandé |
 | `AUTH_USERNAME` / `AUTH_PASSWORD` | Identifiants de l’interface |
 | `SESSION_SECRET` | Secret des cookies de session (unique) |
@@ -105,6 +118,8 @@ Si vous ouvrez l’UI via une IP LAN ou un nom DNS, ajoutez-les à `AUTH_CORS_OR
 ```env
 AUTH_CORS_ORIGINS=http://localhost:5173,http://192.168.1.10:5173
 ```
+
+Les réglages modifiés dans l'interface sont enregistrés en base et prennent le pas sur `.env`.
 
 ## Accès distant
 
@@ -137,7 +152,6 @@ docker compose up -d --build
 
 ## Limites (V0)
 
-- Films uniquement.
 - Le rapprochement du stock local repose sur titre + année parsés depuis le nom de fichier.
 - Pas de déplacement / renommage automatique après téléchargement.
 - Les URLs privées C411 ne sont pas persistées : elles sont rafraîchies au moment du téléchargement.

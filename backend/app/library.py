@@ -1,16 +1,28 @@
 import re
+import threading
 from pathlib import Path
 from app.config import settings
 from app.db import LibraryFile
+from app.services import norm
 
 VIDEO={".mkv",".mp4",".m4v",".avi",".ts",".m2ts",".mpeg",".mpg"}
 
+_YEAR=re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)")
+_TECH=re.compile(r"(?i)(?<![a-z0-9])(?:2160p|1080p|720p|576p|480p|x26[45]|h\.?26[45]|hevc|av1|multi|vff|vfq|vostfr|web-?dl|webrip|bluray|bdrip|hdtv|remux)(?![a-z0-9])")
+scan_lock=threading.Lock()
+
+class LibraryUnavailable(RuntimeError):
+    pass
+
 def parse_name(name):
     stem=Path(name).stem
-    ym=re.search(r"(?<!\d)((?:19|20)\d{2})(?!\d)",stem)
+    tech=_TECH.search(stem)
+    head=stem[:tech.start()] if tech else stem
+    # Le dernier millésime est l'année du film ; un titre peut commencer par une année
+    # (« 2001 A Space Odyssey 1968 »). Seul en tête, il fait partie du titre (« 1917 »).
+    ym=next((m for m in reversed(list(_YEAR.finditer(head))) if head[:m.start()].strip(" -._([")),None)
     year=int(ym.group(1)) if ym else None
-    cut=ym.start() if ym else len(stem)
-    title=re.sub(r"[._]+"," ",stem[:cut]).strip(" -._")
+    title=re.sub(r"[._]+"," ",head[:ym.start()] if ym else head).strip(" -._([")
     up=stem.upper()
     rm=re.search(r"(?i)\b(2160p|1080p|720p|576p|480p)\b",stem)
     res=rm.group(1) if rm else ""
@@ -21,22 +33,33 @@ def parse_name(name):
     return title,year,res,codec,lang,source,(gm.group(1) if gm else "")
 
 def normalize(s):
-    s=(s or "").lower()
-    s=re.sub(r"[^a-z0-9à-ÿ]+"," ",s)
-    return re.sub(r"\s+"," ",s).strip()
+    """Titre comparable, sans accents : les noms de fichiers scène sont en ASCII."""
+    return norm(s)
+
+def video_files(root):
+    """Vidéos du dossier. Un dossier absent ne doit jamais être pris pour une bibliothèque vide."""
+    root=Path(root)
+    if not root.is_dir():
+        raise LibraryUnavailable(f"Dossier introuvable : {root}")
+    return [p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in VIDEO]
 
 def scan(db):
-    root=Path(settings.library_path)
+    with scan_lock:
+        return _scan(db)
+
+def _scan(db):
+    files=video_files(settings.library_path)
+    if not files and db.query(LibraryFile).first():
+        raise LibraryUnavailable("Bibliothèque films vide alors qu'elle ne l'était pas : montage à vérifier, stock conservé")
     seen=set()
     stats={"added":0,"updated":0,"unchanged":0,"removed":0}
-    for p in root.rglob("*"):
-        if not p.is_file() or p.suffix.lower() not in VIDEO:
-            continue
+    for p in files:
         st=p.stat(); seen.add(str(p))
         row=db.query(LibraryFile).filter_by(path=str(p)).first()
-        if row and row.size_bytes==st.st_size and row.mtime==st.st_mtime:
-            stats["unchanged"]+=1; continue
         title,year,res,codec,lang,source,group=parse_name(p.name)
+        if (row and row.size_bytes==st.st_size and row.mtime==st.st_mtime
+                and row.parsed_title==title and row.parsed_year==year):
+            stats["unchanged"]+=1; continue
         if not row:
             row=LibraryFile(path=str(p),filename=p.name)
             db.add(row); stats["added"]+=1
@@ -53,7 +76,7 @@ def scan(db):
     return stats
 
 def local_matches(db,title,original_title,year):
-    names={normalize(title),normalize(original_title)}
+    names={normalize(title),normalize(original_title)}-{""}
     out=[]
     for r in db.query(LibraryFile).all():
         if year and r.parsed_year and r.parsed_year!=year:
