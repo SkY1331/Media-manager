@@ -44,6 +44,16 @@ _YEAR = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)")
 _TMDB_TAG = re.compile(r"\{tmdb-(\d+)\}", re.I)
 _COUNTRY = {"us": "US", "uk": "GB", "gb": "GB", "au": "AU", "nz": "NZ", "ca": "CA", "fr": "FR"}
 MAX_SPAN = 60
+ABSOLUTE = -1  # saison fictive : numérotation continue, convertie avec la fiche TMDB
+
+# Noms de fichiers sans saison explicite, du plus sûr au plus vague.
+_FILE_SEASON_EPISODE = re.compile(r"(?<![a-z0-9])s(\d{2})(\d{2})(?!\d)", re.I)
+_FILE_EPISODE = re.compile(r"(?<![a-z0-9])(?:e|ep|episode)[ ._]*(\d{1,4})(?![a-z0-9])", re.I)
+_FILE_NUMBER = (
+    re.compile(r"^()(\d{1,3})(?!\d|p\b)"),
+    re.compile(r"\((\d{1,3})-\d{1,3}\)()"),
+    re.compile(r"^(?:.*?) - (\d{1,3})(?= |$)()"),
+)
 
 
 def _ascii(s):
@@ -53,11 +63,15 @@ def _ascii(s):
 
 def _split_title(text):
     """Titre et année éventuelle placés avant le marqueur de saison."""
-    text = re.sub(r"\{[^}]*\}", " ", text)
+    text = re.sub(r"\{[^}]*\}|^\s*\[[^\]]*\]", " ", text)
     text = re.sub(r"[._]+", " ", text).strip(" -([")
     year = None
-    m = next((m for m in reversed(list(_YEAR.finditer(text))) if text[:m.start()].strip(" -([")), None)
-    if m:
+    years = [m for m in _YEAR.finditer(text) if text[:m.start()].strip(" -([")]
+    if years:
+        m = years[-1]
+        # « (2011-2019) » : la première année est celle de la série.
+        if len(years) > 1 and re.fullmatch(r"\s*-\s*", text[years[-2].end():m.start()]):
+            m = years[-2]
         year = int(m.group(1))
         text = text[:m.start()]
     return re.sub(r"\s+", " ", text).strip(" -()[]"), year
@@ -323,16 +337,39 @@ def parse_episode_file(path, root):
     title, year = (parsed["title"], parsed["year"]) if episodes else ("", None)
     if not episodes:
         # « Saison 1/03 - Titre.mkv » : la saison vient du dossier.
+        stem = _ascii(path.stem)
         folder = next((p for p in (parse_series_name(x) for x in reversed(parts[:-1])) if p and len(p["seasons"]) == 1), None)
-        m = re.match(r"(?:e|ep|episode)?[ ._-]*(\d{1,3})(?!\d|p\b)", _ascii(path.stem), re.I)
-        if not folder or not m:
+        season = folder["seasons"][0] if folder else ABSOLUTE
+        both, m = _FILE_SEASON_EPISODE.search(stem), _FILE_EPISODE.search(stem)
+        if both:
+            m, episodes = both, [(int(both.group(1)), int(both.group(2)))]
+        elif m:
+            episodes = [(season, int(m.group(1)))]
+        elif folder:
+            m = next((x for x in (r.search(stem) for r in _FILE_NUMBER) if x), None)
+            if m:
+                episodes = [(season, int(m.group(1) or m.group(2)))]
+        if not episodes:
             return None
-        episodes = [(folder["seasons"][0], int(m.group(1)))]
+        title, year = _split_title(stem[:m.start()])
     folder = parse_series_name(show)
     folder_title, folder_year = (folder["title"], folder["year"]) if folder else _split_title(_ascii(show))
+    if folder and not folder_title:  # « S01 - Never Have I Ever »
+        folder_title, folder_year = _split_title(_SEASON.sub(" ", _ascii(show), count=1))
     tag = _TMDB_TAG.search("/".join(parts))
     return {"title": title, "folder_title": folder_title, "year": folder_year or year,
             "tmdb_id": int(tag.group(1)) if tag else None, "episodes": json.dumps(episodes)}
+
+
+def absolute_folders(infos):
+    """Dossiers « Saison 2 » dont les numéros continuent ceux de la saison 1 (Naruto 36, 37…)."""
+    first = {}
+    for path, info in infos.items():
+        season, number = json.loads(info["episodes"])[0]
+        named = parse_series_name(path.stem)
+        if season > 1 and not (named and named["episodes"]):
+            first[path.parent] = min(number, first.get(path.parent, number))
+    return {folder for folder, number in first.items() if number > 10}
 
 
 def scan_series(db):
@@ -343,11 +380,17 @@ def scan_series(db):
         if not files and rows:
             raise LibraryUnavailable("Bibliothèque séries vide alors qu'elle ne l'était pas : montage à vérifier, stock conservé")
         stats = {"added": 0, "updated": 0, "unchanged": 0, "removed": 0, "unrecognized": 0}
+        infos = {}
         for p in files:
             info = parse_episode_file(p, root)
-            if not info:
+            if info:
+                infos[p] = info
+            else:
                 stats["unrecognized"] += 1
-                continue
+        continued = absolute_folders(infos)
+        for p, info in infos.items():
+            if p.parent in continued:
+                info["episodes"] = json.dumps([(ABSOLUTE, n) for _, n in json.loads(info["episodes"])])
             info.update(filename=p.name, size_bytes=p.stat().st_size)
             row = rows.pop(str(p), None)
             if not row:
@@ -384,7 +427,12 @@ def owned_episodes(index, meta):
             same = any(title_matches(meta, t, year) for t in (folder, title) if t)
         if same:
             owned |= episodes
-    return owned
+    order = [(s["number"], e["number"]) for s in meta.get("seasons") or [] if s["number"] > 0 for e in s["episodes"]]
+    if not order:
+        return owned
+    return {e for e in owned if e[0] != ABSOLUTE} | {
+        order[n - 1] for s, n in owned if s == ABSOLUTE and 0 < n <= len(order)
+    }
 
 
 # ---------- Suivi ----------

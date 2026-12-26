@@ -179,6 +179,37 @@ class SeriesFlow(Base):
         self.assertEqual(states[2], ["missing", "missing", "upcoming", "upcoming"])
         self.assertEqual(series.scan_series(self.db)["unchanged"], 4)
 
+    def test_real_file_names(self):
+        for path, episodes, titles in [
+            ("Band of Brothers (2001) MULTi [1080p]/Band of Brothers E01 (Currahee).mkv", [[-1, 1]], {"Band of Brothers"}),
+            ("Bref - Intégrale/Bref - Episode 82 - Bref.mkv", [[-1, 82]], {"Bref"}),
+            ("En Therapie - Saison 2/En thérapie - Saison 2 (9-35)_Arte_2022_04_14.mp4", [[2, 9]], {"En Therapie"}),
+            ("L'attaque des titans Saison 1 Complete FR/UBT-L.Attaque.VOL04.ep25.FINAL.avi", [[1, 25]], {"L'attaque des titans"}),
+            ("Rome/Season 2/Rome S0210.mkv", [[2, 10]], {"Rome"}),
+            ("S01 - Never Have I Ever/S01E01 Pilote.mkv", [[1, 1]], {"Never Have I Ever"}),
+            ("[SR-71] Naruto integrale [1080p]/Saison 2/Naruto - 36 VF [1080p][X265].mkv", [[2, 36]], {"Naruto"}),
+            ("Game Of Thrones (2011-2019)/S01E01.mkv", [[1, 1]], {"Game Of Thrones"}),
+        ]:
+            info = series.parse_episode_file(SERIES / path, SERIES)
+            self.assertIsNotNone(info, path)
+            self.assertEqual(json.loads(info["episodes"]), episodes, path)
+            self.assertLessEqual(titles, {info["title"], info["folder_title"]}, path)
+        for path in ("Conan - Films/Conan.Film.01.1080p.mkv", "Bref/Bref..mkv", "Serge/Bloques #105 - Les aventures.mp4"):
+            self.assertIsNone(series.parse_episode_file(SERIES / path, SERIES), path)
+
+    def test_continuous_numbering(self):
+        self.file(SERIES, "Finie/Finie E01.mkv")
+        self.file(SERIES, "Finie/Finie E03.mkv")
+        series.scan_series(self.db)
+        owned = series.owned_episodes(series.library_index(self.db), series.series_meta(20))
+        self.assertEqual(owned, {(1, 1), (2, 1)})
+        for season, numbers in ((1, (1, 2)), (2, (36, 37)), (3, (1, 2))):
+            for n in numbers:
+                self.file(SERIES, f"Naruto/Saison {season}/Naruto - {n:02d} VF.mkv")
+        series.scan_series(self.db)
+        found = {tuple(json.loads(f.episodes)[0]) for f in self.db.query(D.EpisodeFile).all() if f.folder_title == "Naruto"}
+        self.assertEqual(found, {(1, 1), (1, 2), (-1, 36), (-1, 37), (3, 1), (3, 2)})
+
     def test_release_checks(self):
         TORRENTS.extend([(f"Severance.S01.{TAG}", 11, 9), (f"Severance.S01.REPACK.{TAG}", 13, 9), (f"Autre.Serie.S01.{TAG}", 5, 9),
                          (f"Severance.S01E01.{TAG}", 2, 9), (f"Severance.S01E02.FRENCH.1080p.x265-A", 2, 9), (f"Severance.S02E01.{TAG}", 2, 9)])
