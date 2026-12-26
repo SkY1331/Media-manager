@@ -224,6 +224,13 @@ class SeriesFlow(Base):
         self.assertEqual({x["label"] for x in self.api.get("/api/series/10/releases?season=1&episode=1").json()["results"]
                           if x["tmdb_match"]}, {"S01E01", "Saison 1"})
 
+    def test_non_latin_titles(self):
+        meta = {"tmdb_id": 1, "title": "Le Problème à 3 corps", "original_title": "3 Body Problem", "alt_titles": ["3体"]}
+        self.assertFalse(series.title_matches(meta, "3"))
+        self.assertTrue(series.title_matches(meta, "3 Body Problem"))
+        self.assertTrue(series.title_matches({"tmdb_id": 2, "title": "3%"}, "3"))
+        self.assertTrue(series.title_matches({"tmdb_id": 3, "title": "Cœur Été"}, "Coeur Ete"))
+
     def test_country_suffix(self):
         meta = series.series_meta(30)
         self.assertTrue(series.title_matches(meta, "The Office US"))

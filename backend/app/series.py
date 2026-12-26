@@ -61,6 +61,11 @@ def _ascii(s):
     return "".join(c for c in s if not unicodedata.combining(c))
 
 
+def _latin(name):
+    """Un titre non latin (« 3体 ») se réduirait à « 3 » une fois normalisé : inutilisable pour comparer."""
+    return not any(c.isalpha() and ord(c) > 0x24F for c in _ascii(name))
+
+
 def _split_title(text):
     """Titre et année éventuelle placés avant le marqueur de saison."""
     text = re.sub(r"\{[^}]*\}|^\s*\[[^\]]*\]", " ", text)
@@ -224,6 +229,8 @@ def title_matches(meta, title, year=None, seasons=()):
     names = [meta["title"], meta.get("original_title"), *(meta.get("alt_titles") or [])]
     tokens = _title_tokens(title)
     for name in filter(None, names):
+        if not _latin(name):
+            continue
         if compact == _compact_title(name):
             return True
         wanted = _title_tokens(name)
